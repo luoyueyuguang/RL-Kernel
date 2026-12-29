@@ -56,6 +56,8 @@ _rotation = register_rotation(
 class MultiAxisRoPETritonOp(MultiAxisRoPEMetadata):
     backend_id = "rlkernel.triton.multi_axis_rope.v1"
     kernel_id = "rl_engine.backends.shared.triton.rope._flash_attn_rotary.rotary_kernel"
+    backend_alias = "triton"
+    default_architecture = "cuda"
 
     def __init__(self):
         if torch.version.hip is not None or not torch.cuda.is_available():

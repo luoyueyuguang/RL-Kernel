@@ -9,14 +9,20 @@ Qwen-Image 2.1 sequence-position wrapper live in `rl_engine/models/qwen_image21/
 ```python
 import torch
 
-from rl_engine.models.qwen_image21.rope_3axis import build_rope_table, rope_3axis, rope_positions
+from rl_engine.models.qwen_image21.rope_3axis import prepare_rope_table, rope_3axis
 
 segments = [("text", 3), ("image", 4, 4)]
-positions = rope_positions(segments)          # CPU int64 [S, 3]
-cos, sin = build_rope_table(positions)        # CPU FP32 [S, 64], then moved per device
-x = torch.randn(2, len(positions), 3, 128, dtype=torch.bfloat16)
-y = rope_3axis(x, segments, backend="reference")
+table = prepare_rope_table(segments, device="cpu")  # CPU FP32 [S, 64], moved per device
+x = torch.randn(2, table.cos.shape[0], 3, 128, dtype=torch.bfloat16)
+y = rope_3axis(x, table, backend="reference")
 ```
+
+`prepare_rope_table` builds one recorded/fixed `rope_table`; reuse the returned
+`Rope3AxisTable` across Q, K, and layers instead of rebuilding it on every call.
+`rope_table_readback(positions, cos, sin)` and `table.trace()` expose the
+`rope_table` metadata (`architecture="cpu"`, FP32, logical width `(128,)`, storage
+shape `(S, 64)`), while `rope_readback(x, ...)` exposes the `rope` operation metadata
+including requested/actual backend and fallback state.
 
 The shared rotation operation is also available directly:
 
@@ -48,8 +54,9 @@ ROCm qualification remains a separate model row.
 | Argument | Shape | Dtype | Requirements |
 | --- | --- | --- | --- |
 | `x` | `[B, S, H, D]` | `float32`, `bfloat16`, `float16` | `H > 0`; `D` positive and even. Qwen-Image 2.1 uses `D=128`. |
-| `cos`, `sin` | `[S, D/2]` or `[B, S, D/2]` | `float32` | Same device as `x`; no gradients; fixed tables. |
+| `cos`, `sin` | `[S, D/2]` or `[B, S, D/2]` | `float32` | Same device as `x`; no gradients; fixed tables built once. |
 | `positions` | `[S, A]` or `[B, S, A]` | `int32`, `int64` | `A = len(axes_dims)`; coordinates in the configured table range. |
+| `attention_mask` | `[B, S]` | `bool` or integer 0/1 | True/1 marks valid tokens; False/0 marks padding. |
 | Output | Same as `x` | Same as `x` | Computed in FP32 and rounded once to the input dtype. |
 
 `build_multi_axis_cos_sin` builds axis tables on the CPU with the pinned Diffusers
@@ -60,7 +67,11 @@ different even axis widths and a matching range for other layouts.
 For Qwen-Image 2.1, `rope_positions` places text on all three axes, freezes an image
 block's frame coordinate at the position reached by preceding text, lays out its height
 and width grid centred on zero, and advances by `max(height, width)` after the block.
-The per-sample text length must exclude padding.
+`rope_positions_batch` and `prepare_rope_table_batch` handle per-sample segment lists;
+an optional `attention_mask` marks valid tokens (True/1 = valid), leaves padded slots at
+neutral `(0, 0, 0)`, and guarantees padding text never advances text or image positions.
+Single-sequence and batch position/table factories explicitly create tensors on CPU,
+even when `torch.set_default_device` / `torch.device("meta")` is active.
 
 ## Accuracy
 
@@ -87,6 +98,9 @@ extension is present.
 - The Triton kernel requires `D/2` to be a power of two; the CUDA and reference paths accept
   any positive even `D`.
 - Table construction is fixed to CPU FP32 by design and takes no gradients.
+- Strict-profile row-03 integration currently uses the exported metadata provider;
+  final `rope_table` shape (`128` logical width vs `64` per half) and row-03 dtype
+  semantics remain pending Barry's confirmation.
 
 Adapted from the Qwen-Image `multi_axis_rope` work by `@dandan20031031` on
 `test-qwenimage` (`ac17ab87e`), with model-specific Qwen-Image 2.1 positions and tables.

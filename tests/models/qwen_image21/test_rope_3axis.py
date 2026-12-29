@@ -9,9 +9,15 @@ from rl_engine.models.qwen_image21.rope_3axis import (
     AXES_DIMS,
     HEAD_WIDTH,
     build_rope_table,
+    prepare_rope_table,
+    prepare_rope_table_batch,
     rope_3axis,
     rope_positions,
+    rope_positions_batch,
+    rope_readback,
+    rope_table_readback,
 )
+from rl_engine.ops.rope import multi_axis_rope as multi_axis_module
 from rl_engine.ops.rope.multi_axis_rope import get_multi_axis_rope_op
 
 
@@ -97,14 +103,36 @@ def test_table_matches_diffusers_fp32_bits():
 
 def test_sample_text_length_controls_image_frame():
     """Padding text must never move an image token."""
-    short = rope_positions([("text", 2), ("image", 2, 2)])
-    padded = rope_positions([("text", 5), ("image", 2, 2)])
+    short_segments = [("text", 2), ("image", 2, 2)]
+    long_segments = [("text", 5), ("image", 2, 2)]
+    short = rope_positions(short_segments)
+    long = rope_positions(long_segments)
     assert short[-4:, 0].unique().tolist() == [2]
-    assert padded[-4:, 0].unique().tolist() == [5]
-    short_cos, short_sin = build_rope_table(short)
-    padded_cos, padded_sin = build_rope_table(padded)
-    assert not torch.equal(short_cos, padded_cos)
-    assert not torch.equal(short_sin, padded_sin)
+    assert long[-4:, 0].unique().tolist() == [5]
+    # A real padded batch: sample 0 has 6 valid tokens and 3 padding slots.
+    mask = torch.tensor(
+        [
+            [True, True, True, True, True, True, False, False, False],
+            [True, True, True, True, True, True, True, True, True],
+        ]
+    )
+    positions = rope_positions_batch([short_segments, long_segments], attention_mask=mask)
+    assert positions.shape == (2, 9, 3) and positions.device.type == "cpu"
+    assert positions[0, :6].tolist() == short.tolist()
+    assert positions[0, 6:].tolist() == [[0, 0, 0]] * 3
+    assert positions[1].tolist() == long.tolist()
+    assert positions[0, :6][-4:, 0].unique().tolist() == [2]
+
+    table = prepare_rope_table_batch(
+        [short_segments, long_segments], attention_mask=mask, device="cpu"
+    )
+    single = prepare_rope_table(short_segments, device="cpu")
+    assert_bits(table.cos[0, :6], single.cos)
+    assert_bits(table.sin[0, :6], single.sin)
+    x = torch.randn(2, 9, 2, HEAD_WIDTH, generator=torch.Generator().manual_seed(11))
+    padded_out = rope_3axis(x, table, backend="reference")
+    unpadded_out = rope_3axis(x[0:1, :6], single, backend="reference")
+    assert_bits(padded_out[0:1, :6], unpadded_out)
 
 
 def test_swap_height_and_width_changes_table():
@@ -116,10 +144,27 @@ def test_swap_height_and_width_changes_table():
 
 
 def test_table_build_ignores_default_device_and_has_cpu_architecture():
-    positions = rope_positions([("text", 2), ("image", 2, 2)])
-    with torch.device("meta"):
-        cos, sin = build_rope_table(positions, device="cpu")
-    assert cos.device.type == "cpu" and sin.device.type == "cpu"
+    multi_axis_module._axis_tables.cache_clear()
+    mask = torch.ones((1, 6), dtype=torch.bool)
+    try:
+        with torch.device("meta"):
+            positions = rope_positions([("text", 2), ("image", 2, 2)])
+            batch_positions = rope_positions_batch(
+                [[("text", 2), ("image", 2, 2)]], attention_mask=mask
+            )
+            cos, sin = build_rope_table(positions, device="cpu")
+        assert positions.device.type == "cpu" and batch_positions.device.type == "cpu"
+        assert cos.device.type == "cpu" and sin.device.type == "cpu"
+        readback = rope_table_readback(positions, cos, sin)
+        assert readback["operator"] == "rope_table"
+        assert readback["kernel"] == "rl_engine.ops.rope.multi_axis_rope.build_multi_axis_cos_sin"
+        assert readback["architecture"] == "cpu"
+        assert readback["dtype"] == "float32"
+        assert readback["shape"] == (HEAD_WIDTH,)
+        assert readback["table_shape"] == (positions.shape[0], HEAD_WIDTH // 2)
+        assert readback["fallback"] is False
+    finally:
+        multi_axis_module._axis_tables.cache_clear()
 
 
 def test_position_range_is_enforced():
@@ -143,16 +188,17 @@ def test_square_and_nonsquare_rotation_reference():
         [("text", 3), ("image", 4, 4)],
         [("text", 2), ("image", 3, 5), ("text", 1)],
     ):
-        positions = rope_positions(segments)
-        cos, sin = build_rope_table(positions)
+        table = prepare_rope_table(segments)
+        positions = table.positions
+        cos, sin = table.cos, table.sin
         x = torch.randn(2, positions.shape[0], 3, 128, generator=gen).to(torch.bfloat16)
-        result = rope_3axis(x, segments, backend="reference")
+        result = rope_3axis(x, table, backend="reference")
         ref = complex_reference(x, cos, sin)
         torch.testing.assert_close(result.double(), ref, atol=2e-2, rtol=1.6e-2)
 
         x.requires_grad_()
         grad = torch.randn_like(x)
-        y = rope_3axis(x, segments, backend="reference")
+        y = rope_3axis(x, table, backend="reference")
         dx = torch.autograd.grad(y, x, grad)[0]
         ref_dx = complex_reference(grad, cos, sin, transpose=True)
         torch.testing.assert_close(dx.double(), ref_dx, atol=2e-2, rtol=1.6e-2)
@@ -160,3 +206,72 @@ def test_square_and_nonsquare_rotation_reference():
         # The shared rotation rounds once; the FP32 result is the pre-rounding value.
         fp32 = get_multi_axis_rope_op("reference").forward_fp32(x.detach(), cos, sin)
         assert_bits(y, fp32.to(torch.bfloat16))
+
+
+def test_prepared_table_readback_and_rope_readback():
+    segments = [("text", 2), ("image", 2, 2)]
+    table = prepare_rope_table(segments, device="cpu")
+    trace = table.trace()
+    assert trace == table.readback()
+    assert trace["operator"] == "rope_table"
+    assert trace["architecture"] == "cpu"
+    assert trace["compiled"] is False
+    assert trace["prefix_cache"] is False
+    x = torch.randn(
+        1, table.cos.shape[0], 2, HEAD_WIDTH, generator=torch.Generator().manual_seed(3)
+    )
+    info = rope_readback(x, backend="reference", requested_backend="reference")
+    for key in (
+        "operator",
+        "requested_backend",
+        "actual_backend",
+        "kernel",
+        "dtype",
+        "shape",
+        "architecture",
+        "topology",
+        "compiled",
+        "prefix_cache",
+        "fallback",
+    ):
+        assert key in info
+    assert info["operator"] == "rope"
+    assert info["requested_backend"] == "reference"
+    assert info["actual_backend"].startswith("rlkernel.reference.")
+    assert info["dtype"] == "float32"
+    assert info["input_dtype"] == "float32"
+    assert info["output_dtype"] == "float32"
+    assert info["shape"] == (HEAD_WIDTH,)
+    assert info["architecture"] == "cpu"
+    assert info["fallback"] is False
+    assert info["fallback_reason"] is None
+
+    mismatched = rope_readback(x, backend="reference", requested_backend="cuda")
+    assert mismatched["requested_backend"] == "cuda"
+    assert mismatched["fallback"] is True
+
+
+def test_rope_3axis_requires_prepared_table():
+    x = torch.randn(1, 6, 2, HEAD_WIDTH)
+    try:
+        rope_3axis(x, [("text", 2), ("image", 2, 2)], backend="reference")
+    except TypeError as error:
+        assert "prepared Rope3AxisTable" in str(error)
+    else:
+        raise AssertionError("rope_3axis accepted an unprepared segment list")
+
+
+def test_padding_mask_validation():
+    samples = [[("text", 2)], [("text", 3)]]
+    try:
+        rope_positions_batch(samples)
+    except ValueError as error:
+        assert "attention_mask" in str(error)
+    else:
+        raise AssertionError("different lengths accepted without attention_mask")
+    try:
+        rope_positions_batch(samples, attention_mask=torch.tensor([[True, False], [True, True]]))
+    except ValueError as error:
+        assert "valid positions" in str(error)
+    else:
+        raise AssertionError("mismatched mask count accepted")

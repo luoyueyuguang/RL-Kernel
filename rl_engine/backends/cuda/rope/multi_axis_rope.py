@@ -29,6 +29,8 @@ _rotation = register_rotation(
 class MultiAxisRoPECudaOp(MultiAxisRoPEMetadata):
     backend_id = "rlkernel.cuda.multi_axis_rope.v1"
     kernel_id = "torch.ops.rl_kernel_native.multi_axis_rope"
+    backend_alias = "cuda"
+    default_architecture = "cuda"
 
     def __init__(self):
         if not native_available():

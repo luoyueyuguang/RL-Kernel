@@ -18,6 +18,13 @@ q_norm = qk_rmsnorm(q, weight)
 
 The shared implementation is `TwoRoundingsOp` in
 `rl_engine/backends/shared/triton/norm/rmsnorm.py`; Q and K are separate calls.
+The wrapper constructs it with `operator_name="qk_rmsnorm"`, so backward runtime telemetry is
+recorded under `qk_rmsnorm` rather than the generic shared `rms_norm` key.
+
+`qk_rmsnorm_readback(x, output=...)` and `QKRMSNormMetadata.trace/readback` expose stable
+row-03 metadata: operator `qk_rmsnorm`, FP32 working dtype, BF16 input/output dtype,
+logical shape `(128,)`, CUDA architecture, forward/backward kernel IDs, requested/actual
+backend, and fallback state.
 
 ## Backends
 
@@ -64,6 +71,8 @@ explicit no-CUDA error.
 - The model wrapper requires CUDA and Triton; it has no CPU fallback.
 - Cost per Q/K call is measured in the shared RMSNorm tests; no separate benchmark is included
   in this row.
+- Strict-profile row-03 integration currently uses the exported metadata provider; the final
+  composite kernel ID and row-03 dtype semantics remain pending Barry's confirmation.
 
 Adapted from the shared two-rounding RMSNorm of `@abinzzz` (RFC #1476 row 08, PR #1521), with
 Qwen-Image 2.1's 128-wide head shape and `1e-6` epsilon.

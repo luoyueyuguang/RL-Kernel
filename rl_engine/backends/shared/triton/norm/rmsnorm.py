@@ -117,7 +117,7 @@ def _weight_gradient(rows, weight):
 
 class RMSNormTriton(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, weight, eps: float = 1e-6):
+    def forward(ctx, x, weight, eps: float = 1e-6, operator_name: str = "rms_norm"):
         assert x.device.type in ("cuda", "hip", "xpu", "musa")
         assert weight.device.type in ("cuda", "hip", "xpu", "musa")
         assert x.dim() == 2 and weight.dim() == 1
@@ -126,6 +126,7 @@ class RMSNormTriton(torch.autograd.Function):
 
         y, rstd = rmsnorm_triton_forward_with_rstd(x, weight, eps)
         ctx.save_for_backward(x, weight, rstd)
+        ctx.operator_name = str(operator_name)
         return y
 
     @staticmethod
@@ -138,23 +139,24 @@ class RMSNormTriton(torch.autograd.Function):
             dw = _weight_gradient(partial_dw, weight)
             kernel_id += "+rl_engine.ops.autograd.vjp_fp32.reduce_rows_fp32"
         record_backward(
-            "rms_norm",
+            ctx.operator_name,
             kernel_id=kernel_id,
             impl="triton_rmsnorm_dx_declared_fp32_rowfold_dw",
             family="triton",
         )
-        return dx, dw, None
+        return dx, dw, None, None
 
 
-def rmsnorm_triton(x, weight, eps: float = 1e-6):
-    return RMSNormTriton.apply(x, weight, eps)
+def rmsnorm_triton(x, weight, eps: float = 1e-6, *, operator_name: str = "rms_norm"):
+    return RMSNormTriton.apply(x, weight, eps, operator_name)
 
 
 class RMSNormTritonOp:
     """Triton RMSNorm wrapper compatible with the shared operator harness."""
 
-    def __init__(self):
+    def __init__(self, *, operator_name: str = "rms_norm"):
         _require_triton()
+        self.operator_name = str(operator_name)
 
     backward_impl = "triton_rmsnorm_dx_declared_fp32_rowfold_dw"
 
@@ -193,6 +195,9 @@ class _WeightProduct(torch.autograd.Function):
 class TwoRoundingsOp:
     """RMSNorm that rounds to the dtype of ``x`` before and after the weight."""
 
+    def __init__(self, *, operator_name: str = "rms_norm"):
+        self.operator_name = str(operator_name)
+
     def __call__(self, x, weight, *, eps: float):
         normed = self._normalization(x, weight, eps)
         return _WeightProduct.apply(normed, weight) if weight.requires_grad else normed * weight
@@ -201,4 +206,6 @@ class TwoRoundingsOp:
         return {"weight": grad_output.float() * self._normalization(x, weight, eps)}
 
     def _normalization(self, x, weight, eps):
-        return RMSNormTritonOp()(x, torch.ones_like(weight), eps=eps)
+        return RMSNormTritonOp(operator_name=self.operator_name)(
+            x, torch.ones_like(weight), eps=eps
+        )

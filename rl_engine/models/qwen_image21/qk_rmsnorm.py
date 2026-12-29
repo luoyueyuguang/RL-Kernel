@@ -17,8 +17,18 @@ from rl_engine.backends.shared.triton.norm.rmsnorm import _TRITON_AVAILABLE, Two
 OPERATOR_NAME = "qk_rmsnorm"
 HEAD_WIDTH = 128
 EPS = 1e-6
+BACKEND_ID = "rlkernel.cuda.triton.two_roundings_rmsnorm.v1"
+FORWARD_KERNEL_ID = (
+    "rl_engine.backends.shared.triton.norm.rmsnorm._rmsnorm_fwd_kernel"
+    "+rl_engine.backends.shared.triton.norm.rmsnorm._WeightProduct"
+)
+BACKWARD_KERNEL_ID = (
+    "rl_engine.backends.shared.triton.norm.rmsnorm._rmsnorm_bwd_dx_kernel"
+    "+rl_engine.ops.autograd.vjp_fp32.reduce_rows_fp32"
+)
+KERNEL_ID = FORWARD_KERNEL_ID
 
-_OP = TwoRoundingsOp()
+_OP = TwoRoundingsOp(operator_name=OPERATOR_NAME)
 
 
 def qk_rmsnorm(
@@ -59,4 +69,15 @@ def _validate_inputs(x: torch.Tensor, weight: torch.Tensor, eps: float) -> None:
         raise ValueError(f"eps must be a positive number, got {eps!r}")
 
 
-__all__ = ["EPS", "HEAD_WIDTH", "OPERATOR_NAME", "qk_rmsnorm"]
+__all__ = [
+    "BACKEND_ID",
+    "BACKWARD_KERNEL_ID",
+    "EPS",
+    "FORWARD_KERNEL_ID",
+    "HEAD_WIDTH",
+    "KERNEL_ID",
+    "OPERATOR_NAME",
+    "QKRMSNormMetadata",
+    "qk_rmsnorm",
+    "qk_rmsnorm_readback",
+]

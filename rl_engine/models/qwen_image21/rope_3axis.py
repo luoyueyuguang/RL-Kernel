@@ -12,12 +12,15 @@ and the text after an image block continues after ``max(height, width)``.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 import torch
 
 from rl_engine.ops.rope.multi_axis_rope import (
+    UPSTREAM_REVISION,
     build_multi_axis_cos_sin,
     multi_axis_rope,
+    multi_axis_rope_readback,
 )
 
 AXES_DIMS = (16, 56, 56)
@@ -27,6 +30,7 @@ MAX_POSITION = 8191
 HEAD_WIDTH = 128
 OPERATOR_TABLE = "rope_table"
 OPERATOR_ROPE = "rope"
+TABLE_KERNEL_ID = "rl_engine.ops.rope.multi_axis_rope.build_multi_axis_cos_sin"
 
 Segment = tuple[str, int] | tuple[str, int, int]
 
@@ -83,12 +87,12 @@ def rope_positions(segments: Sequence[Segment]) -> torch.Tensor:
         else:
             raise ValueError(f"unknown RoPE segment kind: {kind!r}")
     if not frame:
-        return torch.empty((0, 3), dtype=torch.int64)
+        return torch.empty((0, 3), dtype=torch.int64, device="cpu")
     return torch.stack(
         (
-            torch.tensor(frame, dtype=torch.int64),
-            torch.tensor(height, dtype=torch.int64),
-            torch.tensor(width, dtype=torch.int64),
+            torch.tensor(frame, dtype=torch.int64, device="cpu"),
+            torch.tensor(height, dtype=torch.int64, device="cpu"),
+            torch.tensor(width, dtype=torch.int64, device="cpu"),
         ),
         dim=-1,
     )
@@ -110,33 +114,63 @@ def build_rope_table(
     )
 
 
+def prepare_rope_table(
+    segments: Sequence[Segment],
+    *,
+    device: torch.device | str | None = None,
+) -> Rope3AxisTable:
+    """Build a fixed table once for one sequence; reuse it across Q/K and layers."""
+    positions = rope_positions(segments)
+    cos, sin = build_rope_table(positions, device=device)
+    return Rope3AxisTable(cos=cos, sin=sin, positions=positions)
+
+
+def prepare_rope_table_batch(
+    segments_batch: Sequence[Sequence[Segment]],
+    *,
+    attention_mask: torch.Tensor | None = None,
+    device: torch.device | str | None = None,
+) -> Rope3AxisTable:
+    """Build per-sample tables once for a padded or shared-length batch."""
+    positions = rope_positions_batch(segments_batch, attention_mask=attention_mask)
+    cos, sin = build_rope_table(positions, device=device)
+    return Rope3AxisTable(cos=cos, sin=sin, positions=positions)
+
+
 def apply_rope(
     x: torch.Tensor,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
+    cos: torch.Tensor | Rope3AxisTable,
+    sin: torch.Tensor | None = None,
     *,
     backend: str = "auto",
 ) -> torch.Tensor:
     """Rotate already-normalized Q or K ``[B, S, H, 128]`` tensors."""
-    return multi_axis_rope(x, cos, sin, backend=backend)
+    if isinstance(cos, Rope3AxisTable):
+        if sin is not None:
+            raise TypeError("apply_rope takes either a Rope3AxisTable or cos/sin, not both")
+        cos_tensor, sin_tensor = cos.cos, cos.sin
+    else:
+        if sin is None:
+            raise TypeError("apply_rope requires sin when cos is a tensor")
+        cos_tensor, sin_tensor = cos, sin
+    return multi_axis_rope(x, cos_tensor, sin_tensor, backend=backend)
 
 
 def rope_3axis(
     x: torch.Tensor,
-    segments: Sequence[Segment],
+    table: Rope3AxisTable,
     *,
     backend: str = "auto",
 ) -> torch.Tensor:
-    """Build the shared sequence table and rotate ``x`` [B, S, H, 128]."""
+    """Apply a prepared fixed table to ``x`` [B, S, H, 128]."""
     if x.ndim != 4:
         raise ValueError(f"x must be [B, S, H, 128], got {tuple(x.shape)}")
-    positions = rope_positions(segments)
-    if positions.shape[0] != x.shape[1]:
-        raise ValueError(
-            f"segments produce {positions.shape[0]} tokens, but x has sequence length {x.shape[1]}"
+    if not isinstance(table, Rope3AxisTable):
+        raise TypeError(
+            "rope_3axis expects a prepared Rope3AxisTable; call prepare_rope_table once "
+            "and reuse the table instead of rebuilding per call"
         )
-    cos, sin = build_rope_table(positions, device=x.device)
-    return apply_rope(x, cos, sin, backend=backend)
+    return apply_rope(x, table, backend=backend)
 
 
 __all__ = [
@@ -146,9 +180,15 @@ __all__ = [
     "MIN_POSITION",
     "OPERATOR_ROPE",
     "OPERATOR_TABLE",
+    "Rope3AxisTable",
     "THETA",
     "apply_rope",
     "build_rope_table",
+    "prepare_rope_table",
+    "prepare_rope_table_batch",
     "rope_3axis",
     "rope_positions",
+    "rope_positions_batch",
+    "rope_readback",
+    "rope_table_readback",
 ]

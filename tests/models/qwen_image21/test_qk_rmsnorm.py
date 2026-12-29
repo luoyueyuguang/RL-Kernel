@@ -8,7 +8,19 @@ import torch
 
 from rl_engine.backends.shared.triton.norm.rmsnorm import _TRITON_AVAILABLE
 from rl_engine.contracts.numerical import load_contract, resolve_tolerance
-from rl_engine.models.qwen_image21.qk_rmsnorm import EPS, HEAD_WIDTH, qk_rmsnorm
+from rl_engine.models.qwen_image21.qk_rmsnorm import (
+    BACKWARD_KERNEL_ID,
+    EPS,
+    FORWARD_KERNEL_ID,
+    HEAD_WIDTH,
+    OPERATOR_NAME,
+    qk_rmsnorm,
+    qk_rmsnorm_readback,
+)
+from rl_engine.ops.autograd.backward_runtime import (
+    reset_backward_runtime,
+    snapshot_backward_runtime,
+)
 from rl_engine.validation.common.batch_invariance import bits_equal
 
 needs_gpu = pytest.mark.skipif(
@@ -98,6 +110,21 @@ def test_frozen_weight():
     assert bits_equal(x.grad, dx)
 
 
+@needs_gpu
+def test_backward_runtime_uses_qk_rmsnorm_operator_name():
+    reset_backward_runtime()
+    x, weight = make_inputs((2, 3, 4, HEAD_WIDTH))
+    y = qk_rmsnorm(x, weight)
+    y.backward(torch.randn_like(y))
+    snapshot = snapshot_backward_runtime()
+    assert OPERATOR_NAME in snapshot
+    assert "rms_norm" not in snapshot
+    assert snapshot[OPERATOR_NAME]["kernel_ids"] == [
+        "rl_engine.backends.shared.triton.norm.rmsnorm._rmsnorm_bwd_dx_kernel",
+        "rl_engine.ops.autograd.vjp_fp32.reduce_rows_fp32",
+    ]
+
+
 @pytest.mark.parametrize(
     ("x", "weight", "exc"),
     [
@@ -140,3 +167,39 @@ def test_requires_cuda():
     weight = torch.ones(HEAD_WIDTH, dtype=torch.bfloat16)
     with pytest.raises(RuntimeError, match="CUDA"):
         qk_rmsnorm(x, weight)
+
+
+def test_readback_metadata_provider():
+    x = torch.randn(2, 3, 4, HEAD_WIDTH, dtype=torch.bfloat16)
+    output = torch.empty_like(x)
+    info = qk_rmsnorm_readback(x, output=output)
+    for key in (
+        "operator",
+        "kernel",
+        "dtype",
+        "shape",
+        "architecture",
+        "topology",
+        "compiled",
+        "prefix_cache",
+        "fallback",
+        "requested_backend",
+        "actual_backend",
+        "input_dtype",
+        "output_dtype",
+        "backward_kernel_id",
+    ):
+        assert key in info
+    assert info["operator"] == OPERATOR_NAME
+    assert info["kernel"] == FORWARD_KERNEL_ID
+    assert info["backward_kernel_id"] == BACKWARD_KERNEL_ID
+    assert info["dtype"] == "float32"
+    assert info["input_dtype"] == "bfloat16"
+    assert info["output_dtype"] == "bfloat16"
+    assert info["shape"] == (HEAD_WIDTH,)
+    assert info["output_shape"] == tuple(output.shape)
+    assert info["fallback"] is False
+    assert info["fallback_reason"] is None
+    assert info["topology"] == "per_head_two_bf16_roundings"
+    mismatched = qk_rmsnorm_readback(x, requested_backend="cpu")
+    assert mismatched["fallback"] is True

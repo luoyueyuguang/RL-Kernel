@@ -12,6 +12,8 @@ class NativeMultiAxisRoPEOp(MultiAxisRoPEMetadata):
     op_class = "elementwise"
     backend_id = "rlkernel.reference.multi_axis_rope.v1"
     kernel_id = "rl_engine.reference.rope.multi_axis_rope.NativeMultiAxisRoPEOp"
+    backend_alias = "reference"
+    default_architecture = "cpu"
 
     def __call__(self, x, cos, sin):
         return self.forward(x, cos, sin)

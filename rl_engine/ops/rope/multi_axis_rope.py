@@ -34,14 +34,17 @@ def _axis_tables(
     The construction follows ``QwenImage21Rope.rope_params`` in Diffusers
     ``423ab90580b2``: ``torch.outer`` and ``torch.polar`` on CPU FP32.
     """
-    pos_index = torch.arange(max_position + 1, dtype=torch.long)
+    pos_index = torch.arange(max_position + 1, dtype=torch.long, device="cpu")
     neg_count = -min_position
-    neg_index = torch.arange(neg_count, dtype=torch.long).flip(0) * -1 - 1
+    neg_index = torch.arange(neg_count, dtype=torch.long, device="cpu").flip(0) * -1 - 1
     tables = []
     for dim in axes_dims:
         if dim <= 0 or dim % 2:
             raise ValueError(f"axis width must be a positive even integer, got {dim}")
-        inv_freq = 1.0 / torch.pow(theta, torch.arange(0, dim, 2, dtype=torch.float32).div(dim))
+        inv_freq = 1.0 / torch.pow(
+            theta,
+            torch.arange(0, dim, 2, dtype=torch.float32, device="cpu").div(dim),
+        )
         pos_phase = torch.outer(pos_index.to(torch.float32), inv_freq)
         neg_phase = torch.outer(neg_index.to(torch.float32), inv_freq)
         tables.append(
@@ -154,21 +157,75 @@ def multi_axis_rope(x, cos, sin, *, backend="auto"):
     return get_multi_axis_rope_op(backend, device=x.device)(x, cos, sin)
 
 
+def _dtype_name(dtype: torch.dtype) -> str:
+    return str(dtype).replace("torch.", "")
+
+
 class MultiAxisRoPEMetadata:
     backend_id: str
     kernel_id: str
+    backend_alias: str = "reference"
+    default_architecture: str = "cpu"
 
-    def trace(self) -> dict:
+    def trace(
+        self,
+        *,
+        requested_backend: str | None = None,
+        dtype: str = "float32",
+        shape: tuple[int, ...] | None = None,
+        architecture: str | None = None,
+        input_dtype: str | None = None,
+        output_dtype: str | None = None,
+    ) -> dict:
+        requested = "auto" if requested_backend is None else str(requested_backend)
+        actual_architecture = (
+            self.default_architecture if architecture is None else str(architecture)
+        )
+        fallback = requested not in ("auto", self.backend_alias)
         return {
             "operator": "rope",
             "contract": CONTRACT,
+            "requested_backend": requested,
             "actual_backend": self.backend_id,
+            "requested_architecture": actual_architecture,
+            "actual_architecture": actual_architecture,
+            "architecture": actual_architecture,
+            "kernel": self.kernel_id,
             "kernel_id": self.kernel_id,
-            "fallback": False,
+            "dtype": dtype,
+            "input_dtype": dtype if input_dtype is None else input_dtype,
+            "output_dtype": dtype if output_dtype is None else output_dtype,
+            "shape": None if shape is None else tuple(int(dim) for dim in shape),
+            "topology": "bshd_adjacent_pairs",
+            "compiled": False,
+            "prefix_cache": False,
+            "fallback": fallback,
+            "fallback_reason": (
+                None
+                if not fallback
+                else f"requested backend {requested!r} does not match {self.backend_alias!r}"
+            ),
             "layout": "BSHD, adjacent channel pairs",
             "arithmetic": "fp32 separate multiply/add, one output cast, no reduction",
             "table_revision": UPSTREAM_REVISION,
         }
+
+    def readback(self, x: torch.Tensor, *, requested_backend: str | None = None) -> dict:
+        return self.trace(
+            requested_backend=requested_backend,
+            dtype="float32",
+            shape=(int(x.shape[-1]),),
+            architecture="cuda" if x.is_cuda else "cpu",
+            input_dtype=_dtype_name(x.dtype),
+            output_dtype=_dtype_name(x.dtype),
+        )
+
+
+def multi_axis_rope_readback(
+    x: torch.Tensor, *, backend: str = "auto", requested_backend: str | None = None
+) -> dict:
+    op = get_multi_axis_rope_op(backend, device=x.device)
+    return op.readback(x, requested_backend=requested_backend)
 
 
 __all__ = [
@@ -182,5 +239,6 @@ __all__ = [
     "build_multi_axis_cos_sin",
     "get_multi_axis_rope_op",
     "multi_axis_rope",
+    "multi_axis_rope_readback",
     "validate_inputs",
 ]
