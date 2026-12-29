@@ -1,0 +1,162 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+"""Qwen-Image 2.1 RoPE: positions, CPU tables and rotated Q/K."""
+
+import torch
+
+from rl_engine.models.qwen_image21.rope_3axis import (
+    AXES_DIMS,
+    HEAD_WIDTH,
+    build_rope_table,
+    rope_3axis,
+    rope_positions,
+)
+from rl_engine.ops.rope.multi_axis_rope import get_multi_axis_rope_op
+
+
+def assert_bits(a, b):
+    assert a.dtype == b.dtype and a.shape == b.shape
+    assert torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
+
+
+def diffusers_axis_tables(axes_dims=AXES_DIMS, theta=10000):
+    pos_index = torch.arange(8192)
+    neg_index = torch.arange(1024).flip(0) * -1 - 1
+
+    def rope_params(index, dim):
+        inv_freq = 1.0 / torch.pow(theta, torch.arange(0, dim, 2, dtype=torch.float32).div(dim))
+        freqs = torch.outer(index, inv_freq)
+        return torch.polar(torch.ones_like(freqs), freqs)
+
+    return [
+        torch.cat((rope_params(pos_index, dim), rope_params(neg_index, dim))) for dim in axes_dims
+    ]
+
+
+def diffusers_table(positions, *, axes_dims=AXES_DIMS, theta=10000):
+    tables = diffusers_axis_tables(axes_dims, theta)
+    parts = []
+    for axis, table in enumerate(tables):
+        index = positions[:, axis]
+        lookup = torch.where(index >= 0, index, 8192 + (index + 1024))
+        parts.append(table[lookup])
+    cis = torch.cat(parts, dim=-1)
+    return cis.real.contiguous(), cis.imag.contiguous()
+
+
+def complex_reference(x, cos, sin, *, transpose=False):
+    half = x.shape[-1] // 2
+    pairs = x.double().reshape(*x.shape[:-1], half, 2)
+    z = torch.view_as_complex(pairs.contiguous())
+    phase = torch.complex(cos.double(), sin.double()).unsqueeze(-2)
+    if transpose:
+        phase = phase.conj()
+    return torch.view_as_real(z * phase).flatten(-2)
+
+
+def test_positions_text_condition_target_sequence():
+    segments = [
+        ("text", 2),
+        ("image", 3, 5),
+        ("text", 1),
+        ("image", 2, 2),
+        ("text", 2),
+    ]
+    positions = rope_positions(segments)
+    assert positions.dtype == torch.int64 and positions.device.type == "cpu"
+    assert positions.shape == (24, 3)
+    assert positions[0].tolist() == [0, 0, 0]
+    assert positions[1].tolist() == [1, 1, 1]
+    # Image frame is frozen at the position reached by preceding text.
+    image = positions[2:17]
+    assert image[:, 0].unique().tolist() == [2]
+    expected_h = [h for h in range(-2, 1) for _ in range(5)]
+    expected_w = [w for _ in range(3) for w in range(-3, 2)]
+    assert image[:, 1].tolist() == expected_h
+    assert image[:, 2].tolist() == expected_w
+    assert positions[17].tolist() == [7, 7, 7]
+    assert positions[18:22, 0].unique().tolist() == [8]
+    assert positions[18:22, 1].tolist() == [-1, -1, 0, 0]
+    assert positions[18:22, 2].tolist() == [-1, 0, -1, 0]
+    assert positions[22].tolist() == [10, 10, 10]
+    assert positions[23].tolist() == [11, 11, 11]
+
+
+def test_table_matches_diffusers_fp32_bits():
+    positions = rope_positions(
+        [("text", 3), ("image", 3, 5), ("text", 2), ("image", 4, 4), ("text", 1)]
+    )
+    cos, sin = build_rope_table(positions)
+    expected_cos, expected_sin = diffusers_table(positions)
+    assert_bits(cos, expected_cos)
+    assert_bits(sin, expected_sin)
+    assert cos.dtype == sin.dtype == torch.float32
+    assert cos.shape == sin.shape == (positions.shape[0], HEAD_WIDTH // 2)
+
+
+def test_sample_text_length_controls_image_frame():
+    """Padding text must never move an image token."""
+    short = rope_positions([("text", 2), ("image", 2, 2)])
+    padded = rope_positions([("text", 5), ("image", 2, 2)])
+    assert short[-4:, 0].unique().tolist() == [2]
+    assert padded[-4:, 0].unique().tolist() == [5]
+    short_cos, short_sin = build_rope_table(short)
+    padded_cos, padded_sin = build_rope_table(padded)
+    assert not torch.equal(short_cos, padded_cos)
+    assert not torch.equal(short_sin, padded_sin)
+
+
+def test_swap_height_and_width_changes_table():
+    a = rope_positions([("text", 1), ("image", 3, 5)])
+    b = rope_positions([("text", 1), ("image", 5, 3)])
+    ca, sa = build_rope_table(a)
+    cb, sb = build_rope_table(b)
+    assert not torch.equal(ca, cb) or not torch.equal(sa, sb)
+
+
+def test_table_build_ignores_default_device_and_has_cpu_architecture():
+    positions = rope_positions([("text", 2), ("image", 2, 2)])
+    with torch.device("meta"):
+        cos, sin = build_rope_table(positions, device="cpu")
+    assert cos.device.type == "cpu" and sin.device.type == "cpu"
+
+
+def test_position_range_is_enforced():
+    at_limit = rope_positions([("text", 8192)])
+    build_rope_table(at_limit)
+    for segments in (
+        [("text", 8193)],
+        [("image", 2050, 2)],
+    ):
+        try:
+            build_rope_table(rope_positions(segments))
+        except ValueError as error:
+            assert "positions exceed" in str(error)
+        else:
+            raise AssertionError(f"positions out of range accepted: {segments}")
+
+
+def test_square_and_nonsquare_rotation_reference():
+    gen = torch.Generator().manual_seed(19)
+    for segments in (
+        [("text", 3), ("image", 4, 4)],
+        [("text", 2), ("image", 3, 5), ("text", 1)],
+    ):
+        positions = rope_positions(segments)
+        cos, sin = build_rope_table(positions)
+        x = torch.randn(2, positions.shape[0], 3, 128, generator=gen).to(torch.bfloat16)
+        result = rope_3axis(x, segments, backend="reference")
+        ref = complex_reference(x, cos, sin)
+        torch.testing.assert_close(result.double(), ref, atol=2e-2, rtol=1.6e-2)
+
+        x.requires_grad_()
+        grad = torch.randn_like(x)
+        y = rope_3axis(x, segments, backend="reference")
+        dx = torch.autograd.grad(y, x, grad)[0]
+        ref_dx = complex_reference(grad, cos, sin, transpose=True)
+        torch.testing.assert_close(dx.double(), ref_dx, atol=2e-2, rtol=1.6e-2)
+
+        # The shared rotation rounds once; the FP32 result is the pre-rounding value.
+        fp32 = get_multi_axis_rope_op("reference").forward_fp32(x.detach(), cos, sin)
+        assert_bits(y, fp32.to(torch.bfloat16))

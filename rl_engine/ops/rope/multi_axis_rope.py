@@ -1,0 +1,186 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+"""Interleaved multi-axis RoPE with fixed FP32 tables and one output rounding.
+
+The rotation accepts BSHD tensors and adjacent channel pairs. Tables are
+immutable inputs built on the CPU from integer positions, so a caller can
+share one CPU-built table across devices without changing its bits.
+"""
+
+from __future__ import annotations
+
+from functools import lru_cache
+
+import torch
+
+CONTRACT = "multi-axis-rope-interleaved-fp32-one-rounding-v1"
+DEFAULT_AXES_DIMS = (16, 56, 56)
+DEFAULT_THETA = 10000
+DEFAULT_MIN_POSITION = -1024
+DEFAULT_MAX_POSITION = 8191
+UPSTREAM_REVISION = "423ab90580b2"
+
+
+@lru_cache(maxsize=32)
+def _axis_tables(
+    axes_dims: tuple[int, ...],
+    theta: float,
+    min_position: int,
+    max_position: int,
+) -> tuple[torch.Tensor, ...]:
+    """Build the CPU complex64 axis tables in positive-then-negative order.
+
+    The construction follows ``QwenImage21Rope.rope_params`` in Diffusers
+    ``423ab90580b2``: ``torch.outer`` and ``torch.polar`` on CPU FP32.
+    """
+    pos_index = torch.arange(max_position + 1, dtype=torch.long)
+    neg_count = -min_position
+    neg_index = torch.arange(neg_count, dtype=torch.long).flip(0) * -1 - 1
+    tables = []
+    for dim in axes_dims:
+        if dim <= 0 or dim % 2:
+            raise ValueError(f"axis width must be a positive even integer, got {dim}")
+        inv_freq = 1.0 / torch.pow(theta, torch.arange(0, dim, 2, dtype=torch.float32).div(dim))
+        pos_phase = torch.outer(pos_index.to(torch.float32), inv_freq)
+        neg_phase = torch.outer(neg_index.to(torch.float32), inv_freq)
+        tables.append(
+            torch.cat(
+                (
+                    torch.polar(torch.ones_like(pos_phase), pos_phase),
+                    torch.polar(torch.ones_like(neg_phase), neg_phase),
+                ),
+                dim=0,
+            )
+        )
+    return tuple(tables)
+
+
+def build_multi_axis_cos_sin(
+    positions: torch.Tensor,
+    *,
+    axes_dims: tuple[int, ...] = DEFAULT_AXES_DIMS,
+    theta: float = DEFAULT_THETA,
+    min_position: int = DEFAULT_MIN_POSITION,
+    max_position: int = DEFAULT_MAX_POSITION,
+    device: torch.device | str | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gather canonical FP32 cos/sin tables for integer positions.
+
+    ``positions`` is int32/int64 ``[S, A]`` or ``[B, S, A]``, where ``A`` is
+    ``len(axes_dims)``. Every coordinate must lie in ``[min_position,
+    max_position]``. The output has shape ``[..., sum(axis_dims) // 2]`` and
+    is contiguous FP32 on ``device`` (default: ``positions.device``).
+    """
+    if positions.dtype not in (torch.int32, torch.int64):
+        raise TypeError("positions must be int32 or int64")
+    if positions.ndim not in (2, 3):
+        raise ValueError("positions must be [S, A] or [B, S, A]")
+    axes_dims_tuple = tuple(int(dim) for dim in axes_dims)
+    if len(axes_dims_tuple) != positions.shape[-1]:
+        raise ValueError(
+            f"positions last dimension {positions.shape[-1]} does not match "
+            f"len(axes_dims)={len(axes_dims_tuple)}"
+        )
+    if not axes_dims_tuple or any(dim <= 0 or dim % 2 for dim in axes_dims_tuple):
+        raise ValueError("axes_dims must contain positive even integers")
+    if min_position > -1 or max_position < 0:
+        raise ValueError("position range must include both negative and non-negative indices")
+    cpu = positions.detach().to(device="cpu", dtype=torch.long)
+    if cpu.numel():
+        low, high = int(min_position), int(max_position)
+        if bool(((cpu < low) | (cpu > high)).any()):
+            raise ValueError(f"positions exceed the pinned [{low}, {high}] range")
+    tables = _axis_tables(axes_dims_tuple, float(theta), int(min_position), int(max_position))
+    positive_count = int(max_position) + 1
+    cos_parts: list[torch.Tensor] = []
+    sin_parts: list[torch.Tensor] = []
+    for axis, table in enumerate(tables):
+        index = cpu[..., axis]
+        lookup = torch.where(
+            index >= 0,
+            index,
+            positive_count + (index - int(min_position)),
+        )
+        gathered = table.index_select(0, lookup.reshape(-1)).reshape(*lookup.shape, table.shape[-1])
+        cos_parts.append(gathered.real.contiguous())
+        sin_parts.append(gathered.imag.contiguous())
+    cos = torch.cat(cos_parts, dim=-1)
+    sin = torch.cat(sin_parts, dim=-1)
+    target = positions.device if device is None else torch.device(device)
+    return cos.contiguous().to(target), sin.contiguous().to(target)
+
+
+def validate_inputs(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> None:
+    if x.ndim != 4 or x.shape[2] <= 0 or x.shape[3] <= 0 or x.shape[3] % 2:
+        raise ValueError("x must be [B, S, H, D] with H > 0 and positive even D")
+    if x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise TypeError("x must be float16, bfloat16 or float32")
+    half = x.shape[3] // 2
+    shared = (x.shape[1], half)
+    batched = (x.shape[0], x.shape[1], half)
+    if cos.shape not in (shared, batched) or sin.shape != cos.shape:
+        raise ValueError(f"cos/sin must have matching [S, {half}] or [B, S, {half}] shapes")
+    if cos.dtype != torch.float32 or sin.dtype != torch.float32:
+        raise TypeError("cos/sin must be float32")
+    if x.device != cos.device or x.device != sin.device:
+        raise ValueError("x, cos and sin must be on the same device")
+    if cos.requires_grad or sin.requires_grad:
+        raise ValueError("cos/sin are fixed tables; table gradients are unsupported")
+
+
+def get_multi_axis_rope_op(backend: str = "auto", *, device="cpu"):
+    """Resolve an op exposing trace(); explicit backends never silently fall back."""
+    if backend == "auto":
+        from rl_engine.runtime.registry import kernel_registry
+
+        return kernel_registry.get_op("multi_axis_rope", device=device)
+    if backend == "cuda":
+        from rl_engine.backends.cuda.rope.multi_axis_rope import MultiAxisRoPECudaOp
+
+        return MultiAxisRoPECudaOp()
+    if backend == "triton":
+        from rl_engine.backends.shared.triton.rope.multi_axis_rope import MultiAxisRoPETritonOp
+
+        return MultiAxisRoPETritonOp()
+    if backend == "reference":
+        from rl_engine.reference.rope.multi_axis_rope import NativeMultiAxisRoPEOp
+
+        return NativeMultiAxisRoPEOp()
+    raise ValueError(f"unknown multi_axis_rope backend: {backend!r}")
+
+
+def multi_axis_rope(x, cos, sin, *, backend="auto"):
+    return get_multi_axis_rope_op(backend, device=x.device)(x, cos, sin)
+
+
+class MultiAxisRoPEMetadata:
+    backend_id: str
+    kernel_id: str
+
+    def trace(self) -> dict:
+        return {
+            "operator": "rope",
+            "contract": CONTRACT,
+            "actual_backend": self.backend_id,
+            "kernel_id": self.kernel_id,
+            "fallback": False,
+            "layout": "BSHD, adjacent channel pairs",
+            "arithmetic": "fp32 separate multiply/add, one output cast, no reduction",
+            "table_revision": UPSTREAM_REVISION,
+        }
+
+
+__all__ = [
+    "CONTRACT",
+    "DEFAULT_AXES_DIMS",
+    "DEFAULT_MAX_POSITION",
+    "DEFAULT_MIN_POSITION",
+    "DEFAULT_THETA",
+    "MultiAxisRoPEMetadata",
+    "UPSTREAM_REVISION",
+    "build_multi_axis_cos_sin",
+    "get_multi_axis_rope_op",
+    "multi_axis_rope",
+    "validate_inputs",
+]
