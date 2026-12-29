@@ -1,0 +1,142 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+"""Qwen-Image 2.1 Q/K RMSNorm: two roundings, gradients and layout invariance."""
+
+import pytest
+import torch
+
+from rl_engine.backends.shared.triton.norm.rmsnorm import _TRITON_AVAILABLE
+from rl_engine.contracts.numerical import load_contract, resolve_tolerance
+from rl_engine.models.qwen_image21.qk_rmsnorm import EPS, HEAD_WIDTH, qk_rmsnorm
+from rl_engine.validation.common.batch_invariance import bits_equal
+
+needs_gpu = pytest.mark.skipif(
+    not (torch.cuda.is_available() and _TRITON_AVAILABLE),
+    reason="needs a CUDA GPU and Triton",
+)
+
+
+def assert_tier(actual, expected, judgment):
+    tier = resolve_tolerance(
+        load_contract(), judgment=judgment, op_class="reduction", dtype=actual.dtype
+    )
+    torch.testing.assert_close(actual.double(), expected.double(), atol=tier.atol, rtol=tier.rtol)
+
+
+def reference(x, weight, eps=EPS):
+    """FP64 with the same two rounding points as the model."""
+    normed = x.double() * (x.double().square().mean(-1, keepdim=True) + eps).rsqrt()
+    normed = normed.to(torch.bfloat16).double()
+    return normed * weight.double()
+
+
+def make_inputs(shape, *, seed=7):
+    generator = torch.Generator().manual_seed(seed)
+    x = torch.randn(shape, generator=generator)
+    weight = torch.rand(HEAD_WIDTH, generator=generator) + 0.5
+    return x.bfloat16().cuda(), weight.bfloat16().cuda()
+
+
+def run(x, weight, grad, *, eps=EPS):
+    x = x.clone().requires_grad_()
+    weight = weight.clone().requires_grad_()
+    y = qk_rmsnorm(x, weight, eps=eps)
+    y.backward(grad)
+    return y.detach(), x.grad, weight.grad
+
+
+@needs_gpu
+@pytest.mark.parametrize("shape", [(2, 3, 4, HEAD_WIDTH), (5, HEAD_WIDTH)])
+def test_output_and_gradients(shape):
+    x, weight = make_inputs(shape)
+    x *= torch.logspace(-3, 0, x.numel() // HEAD_WIDTH, device="cuda").view(*x.shape[:-1], 1)
+    grad = torch.randn_like(x)
+    actual = run(x, weight, grad)
+    expected = reference(x, weight)
+    assert actual[0].dtype == torch.bfloat16
+    assert actual[1].dtype == torch.bfloat16
+    assert actual[2].dtype == torch.bfloat16
+    assert_tier(actual[0], expected, "forward_accuracy")
+    assert (actual[0] != expected.bfloat16()).double().mean() <= 0.01
+
+    # Autograd through the FP64 reference gives the same two-rounding gradients.
+    xr = x.double().requires_grad_()
+    wr = weight.double().requires_grad_()
+    nr = xr * (xr.square().mean(-1, keepdim=True) + EPS).rsqrt()
+    nr = nr.to(torch.bfloat16).double()
+    yr = nr * wr
+    yr.to(torch.bfloat16).double().backward(grad.double())
+    assert_tier(actual[1], xr.grad.to(torch.bfloat16), "gradient_accuracy")
+    assert_tier(actual[2], wr.grad.to(torch.bfloat16), "gradient_accuracy")
+
+
+@needs_gpu
+def test_batch_and_token_invariance():
+    x, weight = make_inputs((2, 3, 4, HEAD_WIDTH))
+    grad = torch.randn_like(x)
+    output, dx, dw = run(x, weight, grad)
+    for rows in (0, slice(0, 1), slice(1, 2)):
+        part = run(x[rows], weight, grad[rows])
+        assert bits_equal(part[0], output[rows])
+        assert bits_equal(part[1], dx[rows])
+    sample = run(x[:1], weight, grad[:1])
+    flat = x[:1].reshape(12, HEAD_WIDTH)
+    flat_out = run(flat, weight, grad[:1].reshape(12, HEAD_WIDTH))
+    assert bits_equal(flat_out[0], sample[0].reshape(12, HEAD_WIDTH))
+    assert bits_equal(flat_out[1], sample[1].reshape(12, HEAD_WIDTH))
+    assert bits_equal(flat_out[2], sample[2])
+
+
+@needs_gpu
+def test_frozen_weight():
+    x, weight = make_inputs((2, 4, HEAD_WIDTH))
+    grad = torch.randn_like(x)
+    dx = run(x, weight, grad)[1]
+    x = x.clone().requires_grad_()
+    qk_rmsnorm(x, weight).backward(grad)
+    assert bits_equal(x.grad, dx)
+
+
+@pytest.mark.parametrize(
+    ("x", "weight", "exc"),
+    [
+        (
+            torch.randn(2, 64, dtype=torch.bfloat16),
+            torch.ones(64, dtype=torch.bfloat16),
+            ValueError,
+        ),
+        (
+            torch.randn(2, 128, dtype=torch.bfloat16),
+            torch.ones(64, dtype=torch.bfloat16),
+            ValueError,
+        ),
+        (
+            torch.randn(2, 128, dtype=torch.float32),
+            torch.ones(128, dtype=torch.bfloat16),
+            TypeError,
+        ),
+        (
+            torch.randn(2, 128, dtype=torch.bfloat16),
+            torch.ones(128, dtype=torch.float32),
+            TypeError,
+        ),
+    ],
+)
+def test_rejects_invalid_inputs(x, weight, exc):
+    with pytest.raises(exc):
+        qk_rmsnorm(x, weight)
+
+
+def test_rejects_non_positive_epsilon():
+    x = torch.randn(2, HEAD_WIDTH, dtype=torch.bfloat16)
+    weight = torch.ones(HEAD_WIDTH, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="eps"):
+        qk_rmsnorm(x, weight, eps=0.0)
+
+
+def test_requires_cuda():
+    x = torch.randn(2, HEAD_WIDTH, dtype=torch.bfloat16)
+    weight = torch.ones(HEAD_WIDTH, dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match="CUDA"):
+        qk_rmsnorm(x, weight)

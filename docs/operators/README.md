@@ -32,6 +32,7 @@ Every operator page should include:
 - [GRPO Loss](grpo-loss.md)
 - [RoPE](rope.md)
 - [Multi-axis RoPE](multi-axis-rope.md)
+- [Two-rounding Q/K RMSNorm](qk-rmsnorm.md)
 - [LM Head](lm_head.md)
 - [Policy Ratio + KL Penalty](ratio-kl.md)
 - [Pack and Pad](pack-and-pad.md)
