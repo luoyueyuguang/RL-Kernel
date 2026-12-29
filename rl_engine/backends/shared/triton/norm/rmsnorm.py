@@ -166,7 +166,7 @@ class RMSNormTritonOp:
     def forward(self, x, weight, *, eps: float = 1e-6):
         hidden = x.shape[-1]
         x_2d = x.contiguous().view(-1, hidden)
-        y_2d = rmsnorm_triton(x_2d, weight.contiguous(), eps=eps)
+        y_2d = rmsnorm_triton(x_2d, weight.contiguous(), eps=eps, operator_name=self.operator_name)
         return y_2d.view_as(x)
 
     def parameter_vjp_contributions_fp32(self, *, x, weight, grad_output, eps: float = 1e-6):
