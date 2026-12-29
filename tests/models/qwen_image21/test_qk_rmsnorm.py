@@ -114,6 +114,7 @@ def test_frozen_weight():
 def test_backward_runtime_uses_qk_rmsnorm_operator_name():
     reset_backward_runtime()
     x, weight = make_inputs((2, 3, 4, HEAD_WIDTH))
+    x.requires_grad_()
     y = qk_rmsnorm(x, weight)
     y.backward(torch.randn_like(y))
     snapshot = snapshot_backward_runtime()
