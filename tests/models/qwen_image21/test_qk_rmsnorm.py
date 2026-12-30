@@ -121,9 +121,10 @@ def test_backward_runtime_uses_qk_rmsnorm_operator_name():
     snapshot = snapshot_backward_runtime()
     assert OPERATOR_NAME in snapshot
     assert "rms_norm" not in snapshot
+    # The shared two-roundings form multiplies by the weight outside the recorded
+    # normalization kernel; the weight-gradient reduction is not a separate entry.
     assert snapshot[OPERATOR_NAME]["kernel_ids"] == [
-        "rl_engine.backends.shared.triton.norm.rmsnorm._rmsnorm_bwd_dx_kernel",
-        "rl_engine.ops.autograd.vjp_fp32.reduce_rows_fp32",
+        "rl_engine.backends.shared.triton.norm.rmsnorm._rmsnorm_bwd_dx_kernel"
     ]
 
 
