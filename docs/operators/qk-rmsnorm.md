@@ -71,8 +71,10 @@ explicit no-CUDA error.
 - The model wrapper requires CUDA and Triton; it has no CPU fallback.
 - Cost per Q/K call is measured in the shared RMSNorm tests; no separate benchmark is included
   in this row.
-- Strict-profile row-03 integration currently uses the exported metadata provider; the final
-  composite kernel ID and row-03 dtype semantics remain pending Barry's confirmation.
+- Strict-profile row-03 integration uses the exported metadata provider and reports one
+  `qk_rmsnorm` readback per Q or K call, with logical shape `(128,)`, FP32 working dtype,
+  and one combined kernel ID joining the normalization and weight-multiply parts with `+`.
+  Q and K remain two calls per layer; the weight multiply is not reported separately.
 
 Adapted from the shared two-rounding RMSNorm of `@abinzzz` (RFC #1476 row 08, PR #1521), with
 Qwen-Image 2.1's 128-wide head shape and `1e-6` epsilon.

@@ -32,7 +32,10 @@ _OP = TwoRoundingsOp(operator_name=OPERATOR_NAME)
 
 
 class QKRMSNormMetadata:
-    """Stable row-03 metadata provider for the composite Q/K RMSNorm."""
+    """Stable row-03 metadata provider for the composite Q/K RMSNorm.
+
+    Row 03 takes one readback per Q or K call and one combined kernel ID.
+    """
 
     backend_id = BACKEND_ID
     kernel_id = KERNEL_ID

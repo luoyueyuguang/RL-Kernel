@@ -98,9 +98,10 @@ extension is present.
 - The Triton kernel requires `D/2` to be a power of two; the CUDA and reference paths accept
   any positive even `D`.
 - Table construction is fixed to CPU FP32 by design and takes no gradients.
-- Strict-profile row-03 integration currently uses the exported metadata provider;
-  final `rope_table` shape (`128` logical width vs `64` per half) and row-03 dtype
-  semantics remain pending Barry's confirmation.
+- Strict-profile row-03 integration uses the exported metadata provider and reports one
+  `rope_table` readback with logical width `(128,)` (combined cosine and sine width) and
+  FP32 working dtype. The `cos` and `sin` storage shapes `(..., 64)` are exposed only as
+  supplementary `table_shape` metadata, not as separate operators.
 
 Adapted from the Qwen-Image `multi_axis_rope` work by `@dandan20031031` on
 `test-qwenimage` (`ac17ab87e`), with model-specific Qwen-Image 2.1 positions and tables.

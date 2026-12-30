@@ -193,6 +193,10 @@ def test_readback_metadata_provider():
         assert key in info
     assert info["operator"] == OPERATOR_NAME
     assert info["kernel"] == FORWARD_KERNEL_ID
+    kernel_parts = info["kernel"].split("+")
+    assert len(kernel_parts) == 2
+    assert kernel_parts[0].endswith("._rmsnorm_fwd_kernel")
+    assert kernel_parts[1].endswith("._WeightProduct")
     assert info["backward_kernel_id"] == BACKWARD_KERNEL_ID
     assert info["dtype"] == "float32"
     assert info["input_dtype"] == "bfloat16"
