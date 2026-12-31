@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Sequence
+from typing import Mapping, Sequence
 
 import torch
 from torch import Tensor
@@ -41,6 +41,12 @@ ROW_NAME = "modality_positions_rope"
 DEFAULT_HEAD_DIM = 128
 DEFAULT_ROPE_TEMPERATURE = 10000.0
 COORD_COLUMNS = 9
+COORD_COLUMNS_482B = 10
+POSITION_LAYOUT_PREVIEW = "preview"
+POSITION_LAYOUT_482B = "magi2_482b"
+_POSITION_LAYOUTS = (POSITION_LAYOUT_PREVIEW, POSITION_LAYOUT_482B)
+MAGI2_482B_NUM_BANDS = 12
+MAGI2_482B_ROTARY_CHANNELS = 2 * 4 * MAGI2_482B_NUM_BANDS
 _VIDEO_COLUMNS = 3
 _TIME_TOKEN_COORDS = (0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
 _SPATIAL_INTERPOLATIONS = ("extra", "inter")
@@ -175,6 +181,29 @@ class ModalityPositions:
         return len(self.branch_token_counts)
 
 
+@dataclass(frozen=True)
+class PositionTables482B:
+    """Valid-row coordinates and FP32 ``[sin | cos]`` position tables for MAGI-2 482B.
+
+    ``coords`` keeps only the valid prefix (padding rows are dropped), while
+    ``tables`` has shape ``[L, 96]``: four axes of 12 bands give 48 ``sin``
+    values followed by 48 ``cos`` values.
+    """
+
+    coords: Tensor
+    tables: Tensor
+    valid_tokens: int
+    total_tokens: int
+
+    @property
+    def sin(self) -> Tensor:
+        return self.tables[:, : self.tables.shape[1] // 2]
+
+    @property
+    def cos(self) -> Tensor:
+        return self.tables[:, self.tables.shape[1] // 2 :]
+
+
 def get_coords(
     shape: tuple[int, int, int],
     ref_feat_shape: tuple[int, int, int],
@@ -259,18 +288,34 @@ def elementwise_fourier_embed(
     temperature: float = DEFAULT_ROPE_TEMPERATURE,
     in_pixels: bool = False,
     out_dtype: torch.dtype = torch.float32,
+    num_bands: int | None = None,
+    position_layout: str = POSITION_LAYOUT_PREVIEW,
 ) -> Tensor:
-    """Map ``[L, 9]`` coordinates to FP32 RoPE phases matching SandAI.
+    """Map coordinates to FP32 RoPE phases matching SandAI.
 
-    The returned tensor has shape ``[L, 6 * (dim // 8)]``:
-    ``[sin(time, h, w), cos(time, h, w)]`` with each axis contributing
-    ``dim // 8`` bands.
+    Preview (default) expects ``[L, 9]`` coords ``(t, h, w, T, H, W, ref...)``
+    and returns ``[L, 6 * (dim // 8)]`` as ``[sin(time, h, w), cos(time, h, w)]``.
+
+    ``position_layout="magi2_482b"`` expects the engine's four-axis ``[L, 10]``
+    coords ``(text_order, t, h, w, T, H, W, ref_T, ref_H, ref_W)`` and returns
+    ``[L, 96]``: 12 bands per axis, 48 ``sin`` then 48 ``cos`` values in FP32.
     """
-    _require(isinstance(coords, Tensor), "coords must be a torch.Tensor")
     _require(
-        coords.ndim == 2 and coords.shape[1] == COORD_COLUMNS,
-        f"coords must have shape [L, {COORD_COLUMNS}], got {tuple(coords.shape)}",
+        position_layout in _POSITION_LAYOUTS,
+        f"position_layout must be one of {_POSITION_LAYOUTS}, got {position_layout!r}",
     )
+    _require(isinstance(coords, Tensor), "coords must be a torch.Tensor")
+    if position_layout == POSITION_LAYOUT_PREVIEW:
+        _require(
+            coords.ndim == 2 and coords.shape[1] == COORD_COLUMNS,
+            f"coords must have shape [L, {COORD_COLUMNS}], got {tuple(coords.shape)}",
+        )
+    else:
+        _require(
+            coords.ndim == 2 and coords.shape[1] == COORD_COLUMNS_482B,
+            f"position_layout={position_layout!r} requires [L, {COORD_COLUMNS_482B}] "
+            f"four-axis coords, got {tuple(coords.shape)}",
+        )
     _require(
         coords.dtype == torch.float32,
         f"coords must be float32 (declared cast), got {coords.dtype}",
@@ -284,10 +329,32 @@ def elementwise_fourier_embed(
         out_dtype == torch.float32,
         f"RoPE phases declare float32 output, got {out_dtype}",
     )
+    if num_bands is None:
+        num_bands = MAGI2_482B_NUM_BANDS if position_layout == POSITION_LAYOUT_482B else dim // 8
+    else:
+        num_bands = _check_positive_int(num_bands, "num_bands")
+    if position_layout == POSITION_LAYOUT_482B:
+        _require(
+            num_bands == MAGI2_482B_NUM_BANDS,
+            f"position_layout={position_layout!r} requires {MAGI2_482B_NUM_BANDS} bands per axis, "
+            f"got {num_bands}",
+        )
+        _require(
+            MAGI2_482B_ROTARY_CHANNELS <= dim,
+            f"position_layout={position_layout!r} needs {MAGI2_482B_ROTARY_CHANNELS} rotary "
+            f"channels, got dim {dim}",
+        )
 
-    coords_xyz = coords[:, :3]
-    sizes = coords[:, 3:6]
-    refs = coords[:, 6:9]
+    if position_layout == POSITION_LAYOUT_PREVIEW:
+        raw_axis = None
+        coords_xyz = coords[:, :3]
+        sizes = coords[:, 3:6]
+        refs = coords[:, 6:9]
+    else:
+        raw_axis = coords[:, :1]
+        coords_xyz = coords[:, 1:4]
+        sizes = coords[:, 4:7]
+        refs = coords[:, 7:10]
     scales = (refs - 1.0) / (sizes - 1.0)
     both_one = (refs == 1.0) & (sizes == 1.0)
     scales = scales.masked_fill(both_one, 1.0)
@@ -297,8 +364,11 @@ def elementwise_fourier_embed(
     )
     centers = (sizes - 1.0) / 2.0
     centers = torch.cat([torch.zeros_like(centers[:, :1]), centers[:, 1:]], dim=1)
-    bands = freq_bands(dim // 8, temperature=temperature, device=coords.device).to(out_dtype)
-    proj = (coords_xyz - centers).unsqueeze(-1) * scales.unsqueeze(-1) * bands
+    positions = (coords_xyz - centers) * scales
+    if raw_axis is not None:
+        positions = torch.cat([raw_axis, positions], dim=1)
+    bands = freq_bands(num_bands, temperature=temperature, device=coords.device).to(out_dtype)
+    proj = positions.unsqueeze(-1) * bands
     sin_proj = proj.sin()
     cos_proj = proj.cos()
     return torch.cat((sin_proj, cos_proj), dim=1).flatten(1).to(out_dtype).contiguous()
@@ -309,11 +379,20 @@ def rope_phase_embedding(
     *,
     head_dim: int = DEFAULT_HEAD_DIM,
     temperature: float = DEFAULT_ROPE_TEMPERATURE,
+    num_bands: int | None = None,
+    position_layout: str = POSITION_LAYOUT_PREVIEW,
 ) -> Tensor:
     """Build the FP32 attention RoPE input (``sin`` then ``cos`` phases) for ``coords``."""
     _require(
-        coords.ndim == 2 and coords.shape[1] == COORD_COLUMNS,
-        f"coords must have shape [L, {COORD_COLUMNS}], got {tuple(coords.shape)}",
+        position_layout in _POSITION_LAYOUTS,
+        f"position_layout must be one of {_POSITION_LAYOUTS}, got {position_layout!r}",
+    )
+    expected_cols = (
+        COORD_COLUMNS if position_layout == POSITION_LAYOUT_PREVIEW else COORD_COLUMNS_482B
+    )
+    _require(
+        coords.ndim == 2 and coords.shape[1] == expected_cols,
+        f"coords must have shape [L, {expected_cols}], got {tuple(coords.shape)}",
     )
     _require(
         coords.dtype == torch.float32,
@@ -325,6 +404,8 @@ def rope_phase_embedding(
         temperature=temperature,
         in_pixels=False,
         out_dtype=torch.float32,
+        num_bands=num_bands,
+        position_layout=position_layout,
     )
 
 
@@ -442,9 +523,97 @@ def build_rope_phase_inputs(
     *,
     head_dim: int = DEFAULT_HEAD_DIM,
     temperature: float = DEFAULT_ROPE_TEMPERATURE,
+    num_bands: int | None = None,
+    position_layout: str = POSITION_LAYOUT_PREVIEW,
 ) -> Tensor:
     """Build FP32 RoPE phase inputs ``[L, 6 * (head_dim // 8)]`` from coords."""
-    return rope_phase_embedding(coords, head_dim=head_dim, temperature=temperature)
+    return rope_phase_embedding(
+        coords,
+        head_dim=head_dim,
+        temperature=temperature,
+        num_bands=num_bands,
+        position_layout=position_layout,
+    )
+
+
+def _packed_record_field(record: object, name: str) -> object | None:
+    if isinstance(record, Mapping):
+        return record.get(name)
+    return getattr(record, name, None)
+
+
+def build_position_tables_482b(
+    record: object,
+    *,
+    head_dim: int = DEFAULT_HEAD_DIM,
+    temperature: float = DEFAULT_ROPE_TEMPERATURE,
+    device: torch.device | str | None = None,
+) -> PositionTables482B:
+    """Build 482B position tables from the engine's packed sequence record.
+
+    ``record`` is the engine's ``magi2_packed_sequence`` (mapping or object)
+    exposing ``coords`` ``[L, 10]`` FP32, ``modality`` ``[L]``, and ``valid``
+    token count. Padding rows ``[valid:L]`` are dropped before the four-axis
+    RoPE tables are computed; only valid rows receive positions.
+    """
+    coords = _packed_record_field(record, "coords")
+    modality = _packed_record_field(record, "modality")
+    valid = _packed_record_field(record, "valid")
+    _require(isinstance(coords, Tensor), "packed record coords must be a torch.Tensor")
+    _require(isinstance(modality, Tensor), "packed record modality must be a torch.Tensor")
+    _require(valid is not None, "packed record must provide the valid token count")
+    valid_tokens = _check_nonnegative_int(valid, "valid")
+    assert isinstance(coords, Tensor) and isinstance(modality, Tensor)
+    _require(
+        coords.dtype == torch.float32,
+        f"packed record coords must be float32 (declared cast), got {coords.dtype}",
+    )
+    _require(
+        coords.ndim == 2 and coords.shape[1] == COORD_COLUMNS_482B,
+        f"packed record coords must be [L, {COORD_COLUMNS_482B}] four-axis coords, "
+        f"got {tuple(coords.shape)}",
+    )
+    total_tokens = int(coords.shape[0])
+    _require(
+        valid_tokens <= total_tokens,
+        f"valid token count {valid_tokens} exceeds packed rows {total_tokens}; "
+        "positions must not be counted over padding",
+    )
+    _require(
+        modality.ndim == 1 and modality.shape[0] == total_tokens,
+        f"packed record modality must have shape [{total_tokens}], got {tuple(modality.shape)}",
+    )
+    _require(
+        modality.dtype in (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64),
+        f"packed record modality must be an integer tensor, got {modality.dtype}",
+    )
+    _require(
+        bool(((modality >= 0) & (modality <= 2)).all().item()),
+        "packed record modality ids must be 0 (video), 1 (audio), or 2 (text)",
+    )
+    if valid_tokens < total_tokens:
+        _require(
+            bool((modality[valid_tokens:] == 2).all().item()),
+            f"packed padding rows [{valid_tokens}:{total_tokens}] must carry text modality 2; "
+            "positions must not be counted over padding",
+        )
+    valid_coords = coords[:valid_tokens]
+    if device is not None:
+        valid_coords = valid_coords.to(device=device)
+    valid_coords = valid_coords.contiguous()
+    tables = elementwise_fourier_embed(
+        valid_coords,
+        head_dim,
+        temperature=temperature,
+        num_bands=MAGI2_482B_NUM_BANDS,
+        position_layout=POSITION_LAYOUT_482B,
+    )
+    return PositionTables482B(
+        coords=valid_coords,
+        tables=tables,
+        valid_tokens=valid_tokens,
+        total_tokens=total_tokens,
+    )
 
 
 def build_modality_positions_and_rope(
@@ -548,13 +717,20 @@ def permute_position_tensors(
 __all__ = [
     "BranchPositionSpec",
     "COORD_COLUMNS",
+    "COORD_COLUMNS_482B",
     "DEFAULT_HEAD_DIM",
     "DEFAULT_ROPE_TEMPERATURE",
+    "MAGI2_482B_NUM_BANDS",
+    "MAGI2_482B_ROTARY_CHANNELS",
     "ModalityPositions",
     "ModalityPositionsError",
+    "POSITION_LAYOUT_482B",
+    "POSITION_LAYOUT_PREVIEW",
+    "PositionTables482B",
     "RefImagePositionSpec",
     "build_modality_positions",
     "build_modality_positions_and_rope",
+    "build_position_tables_482b",
     "build_rope_phase_inputs",
     "elementwise_fourier_embed",
     "freq_bands",
