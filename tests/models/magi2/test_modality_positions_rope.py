@@ -18,6 +18,7 @@ from rl_engine.models.magi2.modality_positions_rope import (
     RefImagePositionSpec,
     build_modality_positions,
     build_modality_positions_and_rope,
+    build_position_tables_482b,
     build_rope_phase_inputs,
     elementwise_fourier_embed,
     get_coords,
@@ -279,6 +280,129 @@ def test_ref_image_spec_validation() -> None:
         RefImagePositionSpec(token_count=5, feat_shape=(2, 2))
     with pytest.raises(ModalityPositionsError, match="positive"):
         RefImagePositionSpec(token_count=0)
+
+
+def _four_axis_coords() -> torch.Tensor:
+    # (text_order, t, h, w, T, H, W, ref_T, ref_H, ref_W), matching the engine record.
+    return torch.tensor(
+        [
+            [0.0, 0.0, 0.0, 0.0, 2.0, 1.0, 1.0, 2.0, 1.0, 1.0],
+            [0.0, 1.0, 1.0, 0.0, 2.0, 2.0, 3.0, 2.0, 4.0, 5.0],
+            [1.0, 0.0, 0.0, 0.0, 4.0, 1.0, 1.0, 4.0, 1.0, 1.0],
+            [2.0, 0.0, 0.0, 0.0, 3.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+            [4.0, 0.0, 0.0, 0.0, 3.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+        ],
+        dtype=torch.float32,
+    )
+
+
+def _packed_position_record() -> dict[str, object]:
+    coords = _four_axis_coords()
+    padding = torch.tensor(
+        [
+            [0.0, 99.0, 99.0, 99.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0],
+            [0.0, -99.0, 99.0, -99.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0],
+            [0.0, 0.5, 0.5, 0.5, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0],
+        ],
+        dtype=torch.float32,
+    )
+    return {
+        "coords": torch.cat([coords, padding], dim=0),
+        "modality": torch.tensor([0, 0, 1, 2, 2, 2, 2, 2], dtype=torch.int64),
+        "valid": 5,
+    }
+
+
+def test_elementwise_fourier_embed_482b_four_axes_twelve_bands() -> None:
+    coords = _four_axis_coords()
+    tables = elementwise_fourier_embed(coords, 128, position_layout="magi2_482b")
+    assert tables.shape == (5, 96)
+    assert tables.dtype == torch.float32
+
+    raw = coords[:, :1]
+    xyz = coords[:, 1:4]
+    sizes = coords[:, 4:7]
+    refs = coords[:, 7:10]
+    scales = (refs - 1.0) / (sizes - 1.0)
+    scales = torch.where((refs == 1.0) & (sizes == 1.0), torch.ones_like(scales), scales)
+    centers = (sizes - 1.0) / 2.0
+    centers[:, 0] = 0.0
+    positions = torch.cat([raw, (xyz - centers) * scales], dim=-1)
+    bands = 1.0 / (10000.0 ** (torch.arange(12, dtype=torch.float32) / 12))
+    proj = positions.unsqueeze(-1) * bands
+    expected = torch.cat((proj.sin(), proj.cos()), dim=1).flatten(1)
+    torch.testing.assert_close(tables, expected, atol=0.0, rtol=0.0)
+    assert tables[:, :48].shape == (5, 48)
+    assert tables[:, 48:].shape == (5, 48)
+    torch.testing.assert_close(tables[:, :48], proj.sin().flatten(1), atol=0.0, rtol=0.0)
+    torch.testing.assert_close(tables[:, 48:], proj.cos().flatten(1), atol=0.0, rtol=0.0)
+    assert torch.equal(
+        build_rope_phase_inputs(coords, head_dim=128, position_layout="magi2_482b"), tables
+    )
+
+
+def test_position_tables_482b_from_packed_record_skip_padding() -> None:
+    record = _packed_position_record()
+    result = build_position_tables_482b(record)
+    assert result.valid_tokens == 5
+    assert result.total_tokens == 8
+    assert result.coords.shape == (5, 10)
+    assert torch.equal(result.coords, record["coords"][:5])
+    assert result.sin.shape == (5, 48)
+    assert result.cos.shape == (5, 48)
+    assert result.sin.dtype == torch.float32
+    assert result.cos.dtype == torch.float32
+    expected = elementwise_fourier_embed(
+        record["coords"][:5], 128, position_layout="magi2_482b", num_bands=12
+    )
+    assert torch.equal(result.tables, expected)
+    assert torch.equal(result.sin, expected[:, :48])
+    assert torch.equal(result.cos, expected[:, 48:])
+
+    # Attribute-style records work and padding coordinates never move valid tables.
+    attr_result = build_position_tables_482b(
+        SimpleNamespace(
+            coords=record["coords"],
+            modality=record["modality"],
+            valid=record["valid"],
+        )
+    )
+    assert torch.equal(attr_result.tables, result.tables)
+    padded = dict(record)
+    padded_coords = record["coords"].clone()
+    padded_coords[5:] = 1234.5
+    padded["coords"] = padded_coords
+    assert torch.equal(build_position_tables_482b(padded).tables, result.tables)
+
+
+def test_position_tables_482b_rejects_three_axes_sixteen_bands_and_padding() -> None:
+    coords = _four_axis_coords()
+    preview_coords = get_coords((1, 1, 1), (1, 1, 1))
+    with pytest.raises(ModalityPositionsError, match="four-axis"):
+        elementwise_fourier_embed(preview_coords, 128, position_layout="magi2_482b")
+    with pytest.raises(ModalityPositionsError, match="four-axis"):
+        build_position_tables_482b(
+            {
+                "coords": preview_coords,
+                "modality": torch.zeros(1, dtype=torch.int64),
+                "valid": 1,
+            }
+        )
+    with pytest.raises(ModalityPositionsError, match="12"):
+        elementwise_fourier_embed(coords, 128, num_bands=16, position_layout="magi2_482b")
+    with pytest.raises(ModalityPositionsError, match="9"):
+        elementwise_fourier_embed(coords, 128)
+    record = _packed_position_record()
+    with pytest.raises(ModalityPositionsError, match="valid"):
+        build_position_tables_482b({**record, "valid": 9})
+    with pytest.raises(ModalityPositionsError, match="valid"):
+        build_position_tables_482b(
+            {"coords": record["coords"], "modality": record["modality"]}
+        )
+    bad_modality = record["modality"].clone()
+    bad_modality[-1] = 0
+    with pytest.raises(ModalityPositionsError, match="padding"):
+        build_position_tables_482b({**record, "modality": bad_modality})
 
 
 def test_validate_against_row06_packed_layout_when_available() -> None:
